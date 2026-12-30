@@ -3,6 +3,8 @@ package gateway
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,7 +24,7 @@ import (
 // MCP Events JSON-RPC error codes.
 const (
 	rpcEventSubscriptionNotFound = -32001
-	rpcCallbackEndpointError     = -32027
+	rpcCallbackEndpointError     = -32015
 	rpcSubscriptionLimitReached  = -32028
 )
 
@@ -342,10 +344,13 @@ type subscribeParams struct {
 	TTL           int64          `json:"ttl"`
 	TTLSeconds    int64          `json:"ttlSeconds"`
 	TTLSeconds2   int64          `json:"ttl_seconds"`
+	TTLMs         *int64         `json:"ttlMs"`
+	TTLMs2        *int64         `json:"ttl_ms"`
 	Delivery      *struct {
 		Mode         string `json:"mode"`
 		CallbackURL  string `json:"callbackUrl"`
 		CallbackURL2 string `json:"callback_url"`
+		URL          string `json:"url"` // the name in OpenAI's docs and SEP-3415
 		Secret       string `json:"secret"`
 	} `json:"delivery"`
 }
@@ -368,7 +373,7 @@ func (p subscribeParams) mode() string {
 func (p subscribeParams) callbackURL() string {
 	cb := firstNonEmpty(strings.TrimSpace(p.CallbackURL), strings.TrimSpace(p.CallbackURL2))
 	if cb == "" && p.Delivery != nil {
-		cb = firstNonEmpty(strings.TrimSpace(p.Delivery.CallbackURL), strings.TrimSpace(p.Delivery.CallbackURL2))
+		cb = firstNonEmpty(strings.TrimSpace(p.Delivery.CallbackURL), strings.TrimSpace(p.Delivery.CallbackURL2), strings.TrimSpace(p.Delivery.URL))
 	}
 	return cb
 }
@@ -392,6 +397,24 @@ func (p subscribeParams) filterMap() map[string]any {
 }
 
 func (p subscribeParams) ttlDuration() (time.Duration, error) {
+	if p.TTLMs != nil {
+		if *p.TTLMs < 0 {
+			return 0, errors.New("ttlMs must not be negative")
+		}
+		if *p.TTLMs == 0 {
+			return DefaultSubTTL, nil
+		}
+		return time.Duration(*p.TTLMs) * time.Millisecond, nil
+	}
+	if p.TTLMs2 != nil {
+		if *p.TTLMs2 < 0 {
+			return 0, errors.New("ttl_ms must not be negative")
+		}
+		if *p.TTLMs2 == 0 {
+			return DefaultSubTTL, nil
+		}
+		return time.Duration(*p.TTLMs2) * time.Millisecond, nil
+	}
 	secs := p.TTLSeconds
 	if secs == 0 {
 		secs = p.TTLSeconds2
@@ -408,19 +431,34 @@ func (p subscribeParams) ttlDuration() (time.Duration, error) {
 	return time.Duration(secs) * time.Second, nil
 }
 
+// deterministicSubID derives a stable subscription ID from the authenticated
+// principal, callback URL, event name, and canonical filter JSON so repeated
+// events/subscribe calls update the existing subscription in place.
+func deterministicSubID(agent, clientID, eventName string, filters map[string]any, callbackURL string) string {
+	filtersJSON, _ := marshalFilters(filters)
+	h := sha256.New()
+	for _, part := range []string{agent, clientID, eventName, filtersJSON, callbackURL} {
+		_, _ = fmt.Fprintf(h, "%d:%s\n", len(part), part)
+	}
+	return "sub_" + hex.EncodeToString(h.Sum(nil))[:24]
+}
+
 func (g *Gateway) handleEventsSubscribe(w http.ResponseWriter, r *http.Request, id, rawParams json.RawMessage, agent, clientID string) {
 	var p subscribeParams
 	if len(bytes.TrimSpace(rawParams)) == 0 || json.Unmarshal(rawParams, &p) != nil {
+		log.Printf("gateway events: subscribe failed agent=%s code=%d reason=invalid_params", agent, rpcInvalidParams)
 		writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcInvalidParams, Message: "invalid subscribe params"})
 		return
 	}
 	eventName := p.eventName()
 	if !KnownEvent(eventName) {
+		log.Printf("gateway events: subscribe failed agent=%s event=%q code=%d reason=unknown_event", agent, eventName, rpcInvalidParams)
 		writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcInvalidParams, Message: fmt.Sprintf("unknown event %q", eventName)})
 		return
 	}
 	// Dual-compat Mcp-Name check: validate when present, accept when absent.
 	if hdr := strings.TrimSpace(r.Header.Get("Mcp-Name")); hdr != "" && hdr != eventName {
+		log.Printf("gateway events: subscribe failed agent=%s event=%s mcp_name=%q code=%d reason=mcp_name_mismatch", agent, eventName, hdr, rpcInvalidParams)
 		writeEventsRPC(w, id, nil, &eventsRPCError{
 			Code:    rpcInvalidParams,
 			Message: fmt.Sprintf("Mcp-Name header %q does not match event name %q", hdr, eventName),
@@ -428,26 +466,31 @@ func (g *Gateway) handleEventsSubscribe(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	if p.mode() != "webhook" {
+		log.Printf("gateway events: subscribe failed agent=%s event=%s mode=%q code=%d reason=unsupported_mode", agent, eventName, p.mode(), rpcInvalidParams)
 		writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcInvalidParams, Message: fmt.Sprintf("unsupported deliveryMode %q (only webhook is supported)", p.mode())})
 		return
 	}
 	filters, err := ValidateEventFilters(eventName, p.filterMap())
 	if err != nil {
+		log.Printf("gateway events: subscribe failed agent=%s event=%s code=%d reason=invalid_filters err=%v", agent, eventName, rpcInvalidParams, err)
 		writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcInvalidParams, Message: err.Error()})
 		return
 	}
 	ttl, err := p.ttlDuration()
 	if err != nil {
+		log.Printf("gateway events: subscribe failed agent=%s event=%s code=%d reason=invalid_ttl err=%v", agent, eventName, rpcInvalidParams, err)
 		writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcInvalidParams, Message: err.Error()})
 		return
 	}
 	signingSecret := p.signingSecret()
 	if _, err := webhooksign.ParseSecret(signingSecret); err != nil {
+		log.Printf("gateway events: subscribe failed agent=%s event=%s code=%d reason=invalid_secret has_secret=%t", agent, eventName, rpcInvalidParams, signingSecret != "")
 		writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcInvalidParams, Message: err.Error()})
 		return
 	}
 	cbURL := p.callbackURL()
 	if _, err := g.events.checkCallbackURL(cbURL); err != nil {
+		log.Printf("gateway events: subscribe failed agent=%s event=%s code=%d reason=invalid_url callback=%s err=%v", agent, eventName, rpcCallbackEndpointError, SanitizeCallbackURL(cbURL), err)
 		writeEventsRPC(w, id, nil, &eventsRPCError{
 			Code:    rpcCallbackEndpointError,
 			Message: "callback URL rejected: " + err.Error(),
@@ -456,19 +499,33 @@ func (g *Gateway) handleEventsSubscribe(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	// Enforce per-agent subscription cap before issuing any outbound verification POST.
-	active, err := g.events.store.CountActiveForAgent(r.Context(), agent)
+	subID := deterministicSubID(agent, clientID, eventName, filters, cbURL)
+
+	// Enforce per-agent subscription cap before issuing any outbound verification POST,
+	// unless this is an idempotent refresh of an already-active subscription.
+	exists, err := g.events.store.HasOwnedSubscription(r.Context(), subID, agent, clientID)
 	if err != nil {
+		log.Printf("gateway events: subscribe failed agent=%s event=%s code=%d reason=store_lookup err=%v", agent, eventName, rpcInternal, err)
 		writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcInternal, Message: "subscription store unavailable"})
 		return
 	}
-	if active >= g.events.store.maxSubsPerAgent {
-		writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcSubscriptionLimitReached, Message: ErrTooManySubscriptions.Error()})
-		return
+	if !exists {
+		active, err := g.events.store.CountActiveForAgent(r.Context(), agent)
+		if err != nil {
+			log.Printf("gateway events: subscribe failed agent=%s event=%s code=%d reason=store_count err=%v", agent, eventName, rpcInternal, err)
+			writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcInternal, Message: "subscription store unavailable"})
+			return
+		}
+		if active >= g.events.store.maxSubsPerAgent {
+			log.Printf("gateway events: subscribe failed agent=%s event=%s code=%d reason=limit_reached active=%d", agent, eventName, rpcSubscriptionLimitReached, active)
+			writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcSubscriptionLimitReached, Message: ErrTooManySubscriptions.Error()})
+			return
+		}
 	}
 
-	subID := newEventID("sub_")
 	if reason, err := g.events.verifyCallback(r.Context(), subID, cbURL, signingSecret); err != nil {
+		log.Printf("gateway events: subscribe failed agent=%s sub=%s event=%s code=%d reason=%s callback=%s err=%v",
+			agent, subID, eventName, rpcCallbackEndpointError, reason, SanitizeCallbackURL(cbURL), err)
 		writeEventsRPC(w, id, nil, &eventsRPCError{
 			Code:    rpcCallbackEndpointError,
 			Message: "callback verification failed: " + err.Error(),
@@ -478,7 +535,7 @@ func (g *Gateway) handleEventsSubscribe(w http.ResponseWriter, r *http.Request, 
 	}
 
 	tokenHash, _ := r.Context().Value(tokenHashKey{}).(string)
-	sub, err := g.events.store.CreateSubscriptionIfTokenActive(r.Context(), tokenHash, EventSubscription{
+	sub, err := g.events.store.UpsertSubscriptionIfTokenActive(r.Context(), tokenHash, EventSubscription{
 		ID:            subID,
 		Agent:         agent,
 		ClientID:      clientID,
@@ -488,28 +545,38 @@ func (g *Gateway) handleEventsSubscribe(w http.ResponseWriter, r *http.Request, 
 		SigningSecret: signingSecret,
 	}, ttl)
 	if errors.Is(err, ErrTokenRevoked) {
+		log.Printf("gateway events: subscribe failed agent=%s sub=%s event=%s reason=token_revoked", agent, subID, eventName)
 		w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+g.base+`/.well-known/oauth-protected-resource"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	if errors.Is(err, ErrTooManySubscriptions) {
+		log.Printf("gateway events: subscribe failed agent=%s sub=%s event=%s code=%d reason=limit_reached", agent, subID, eventName, rpcSubscriptionLimitReached)
 		writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcSubscriptionLimitReached, Message: err.Error()})
 		return
 	}
 	if err != nil {
+		log.Printf("gateway events: subscribe failed agent=%s sub=%s event=%s code=%d reason=store_save err=%v", agent, subID, eventName, rpcInternal, err)
 		writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcInternal, Message: "failed to save subscription"})
 		return
 	}
 
-	log.Printf("gateway events: subscribed agent=%s sub=%s event=%s callback=%s expires=%s",
-		agent, sub.ID, sub.EventName, SanitizeCallbackURL(sub.CallbackURL), sub.ExpiresAt.Format(time.RFC3339))
+	log.Printf("gateway events: subscribed agent=%s sub=%s event=%s updated=%t callback=%s expires=%s",
+		agent, sub.ID, sub.EventName, exists, SanitizeCallbackURL(sub.CallbackURL), sub.ExpiresAt.Format(time.RFC3339))
 
+	// OpenAI's docs and SEP-3415 name the subscription "id"; subscriptionId
+	// stays for older clients. The request's cursor is not used, so none is
+	// returned.
 	writeEventsRPC(w, id, map[string]any{
+		"resultType":     "complete",
+		"id":             sub.ID,
 		"subscriptionId": sub.ID,
 		"event":          sub.EventName,
 		"deliveryMode":   "webhook",
 		"expiresAt":      sub.ExpiresAt.Format(time.RFC3339),
-		"refreshBefore":  refreshBeforeTime(sub.CreatedAt, sub.ExpiresAt).Format(time.RFC3339),
+		"refreshBefore":  refreshBeforeTime(sub.UpdatedAt, sub.ExpiresAt).Format(time.RFC3339),
+		"cursor":         nil,
+		"truncated":      false,
 	}, nil)
 }
 
@@ -589,45 +656,133 @@ func (g *Gateway) handleEventsRefresh(w http.ResponseWriter, r *http.Request, id
 	}, nil)
 }
 
+type unsubscribeParams struct {
+	SubscriptionID  string         `json:"subscriptionId"`
+	SubscriptionID2 string         `json:"subscription_id"`
+	ID              string         `json:"id"`
+	Name            string         `json:"name"`
+	Event           string         `json:"event"`
+	CallbackURL     string         `json:"callbackUrl"`
+	CallbackURL2    string         `json:"callback_url"`
+	Filters         map[string]any `json:"filters"`
+	Input           map[string]any `json:"input"`
+	Arguments       map[string]any `json:"arguments"`
+	Delivery        *struct {
+		Mode         string `json:"mode"`
+		CallbackURL  string `json:"callbackUrl"`
+		CallbackURL2 string `json:"callback_url"`
+		URL          string `json:"url"`
+	} `json:"delivery"`
+}
+
+func (p unsubscribeParams) subID() string {
+	return firstNonEmpty(strings.TrimSpace(p.SubscriptionID), strings.TrimSpace(p.SubscriptionID2), strings.TrimSpace(p.ID))
+}
+
+func (p unsubscribeParams) eventName() string {
+	return firstNonEmpty(strings.TrimSpace(p.Name), strings.TrimSpace(p.Event))
+}
+
+func (p unsubscribeParams) callbackURL() string {
+	cb := firstNonEmpty(strings.TrimSpace(p.CallbackURL), strings.TrimSpace(p.CallbackURL2))
+	if cb == "" && p.Delivery != nil {
+		cb = firstNonEmpty(strings.TrimSpace(p.Delivery.CallbackURL), strings.TrimSpace(p.Delivery.CallbackURL2), strings.TrimSpace(p.Delivery.URL))
+	}
+	return cb
+}
+
+func (p unsubscribeParams) filterMap() map[string]any {
+	if p.Filters != nil {
+		return p.Filters
+	}
+	if p.Input != nil {
+		return p.Input
+	}
+	return p.Arguments
+}
+
 func (g *Gateway) handleEventsUnsubscribe(w http.ResponseWriter, r *http.Request, id, rawParams json.RawMessage, agent, clientID string) {
-	var p subIDParams
-	if len(bytes.TrimSpace(rawParams)) == 0 || json.Unmarshal(rawParams, &p) != nil || p.subID() == "" {
-		writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcInvalidParams, Message: "subscriptionId is required"})
+	var p unsubscribeParams
+	if len(bytes.TrimSpace(rawParams)) == 0 || json.Unmarshal(rawParams, &p) != nil {
+		log.Printf("gateway events: unsubscribe failed agent=%s code=%d reason=invalid_params", agent, rpcInvalidParams)
+		writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcInvalidParams, Message: "invalid unsubscribe params"})
 		return
 	}
-	if hdr := strings.TrimSpace(r.Header.Get("Mcp-Name")); hdr != "" {
-		existing, err := g.events.store.GetOwnedSubscription(r.Context(), p.subID(), agent, clientID)
-		if errors.Is(err, ErrSubscriptionNotFound) {
+
+	if subID := p.subID(); subID != "" {
+		if hdr := strings.TrimSpace(r.Header.Get("Mcp-Name")); hdr != "" {
+			existing, err := g.events.store.GetOwnedSubscription(r.Context(), subID, agent, clientID)
+			if errors.Is(err, ErrSubscriptionNotFound) {
+				writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcEventSubscriptionNotFound, Message: ErrSubscriptionNotFound.Error()})
+				return
+			}
+			if err != nil {
+				writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcInternal, Message: "failed to look up subscription"})
+				return
+			}
+			if hdr != existing.EventName {
+				writeEventsRPC(w, id, nil, &eventsRPCError{
+					Code:    rpcInvalidParams,
+					Message: fmt.Sprintf("Mcp-Name header %q does not match event name %q", hdr, existing.EventName),
+				})
+				return
+			}
+		}
+		deleted, err := g.events.store.DeleteSubscription(r.Context(), subID, agent, clientID)
+		if err != nil {
+			writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcInternal, Message: "failed to delete subscription"})
+			return
+		}
+		if !deleted {
 			writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcEventSubscriptionNotFound, Message: ErrSubscriptionNotFound.Error()})
 			return
 		}
-		if err != nil {
-			writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcInternal, Message: "failed to look up subscription"})
-			return
-		}
-		if hdr != existing.EventName {
-			writeEventsRPC(w, id, nil, &eventsRPCError{
-				Code:    rpcInvalidParams,
-				Message: fmt.Sprintf("Mcp-Name header %q does not match event name %q", hdr, existing.EventName),
-			})
-			return
-		}
+		g.events.clearGapDefer(subID)
+		log.Printf("gateway events: unsubscribed agent=%s sub=%s", agent, subID)
+		writeEventsRPC(w, id, map[string]any{
+			"subscriptionId": subID,
+			"unsubscribed":   true,
+		}, nil)
+		return
 	}
-	deleted, err := g.events.store.DeleteSubscription(r.Context(), p.subID(), agent, clientID)
+
+	// OpenAI MCP Events / SEP-3415 shape: unsubscribe by (name, arguments, delivery.url), idempotent.
+	eventName := p.eventName()
+	cbURL := p.callbackURL()
+	if eventName == "" || cbURL == "" {
+		log.Printf("gateway events: unsubscribe failed agent=%s code=%d reason=missing_identifier", agent, rpcInvalidParams)
+		writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcInvalidParams, Message: "subscriptionId or (name and delivery.url) is required"})
+		return
+	}
+	if !KnownEvent(eventName) {
+		log.Printf("gateway events: unsubscribe failed agent=%s event=%q code=%d reason=unknown_event", agent, eventName, rpcInvalidParams)
+		writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcInvalidParams, Message: fmt.Sprintf("unknown event %q", eventName)})
+		return
+	}
+	if hdr := strings.TrimSpace(r.Header.Get("Mcp-Name")); hdr != "" && hdr != eventName {
+		writeEventsRPC(w, id, nil, &eventsRPCError{
+			Code:    rpcInvalidParams,
+			Message: fmt.Sprintf("Mcp-Name header %q does not match event name %q", hdr, eventName),
+		})
+		return
+	}
+	filters, err := ValidateEventFilters(eventName, p.filterMap())
 	if err != nil {
+		writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcInvalidParams, Message: err.Error()})
+		return
+	}
+	deletedIDs, err := g.events.store.DeleteSubscriptionsByIdentity(r.Context(), agent, clientID, eventName, filters, cbURL)
+	if err != nil {
+		log.Printf("gateway events: unsubscribe failed agent=%s event=%s code=%d reason=store_delete err=%v", agent, eventName, rpcInternal, err)
 		writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcInternal, Message: "failed to delete subscription"})
 		return
 	}
-	if !deleted {
-		writeEventsRPC(w, id, nil, &eventsRPCError{Code: rpcEventSubscriptionNotFound, Message: ErrSubscriptionNotFound.Error()})
-		return
+	for _, did := range deletedIDs {
+		g.events.clearGapDefer(did)
 	}
-	g.events.clearGapDefer(p.subID())
-	log.Printf("gateway events: unsubscribed agent=%s sub=%s", agent, p.subID())
-	writeEventsRPC(w, id, map[string]any{
-		"subscriptionId": p.subID(),
-		"unsubscribed":   true,
-	}, nil)
+	log.Printf("gateway events: unsubscribed agent=%s event=%s count=%d callback=%s",
+		agent, eventName, len(deletedIDs), SanitizeCallbackURL(cbURL))
+	writeEventsRPC(w, id, map[string]any{}, nil)
 }
 
 type pollEventsParams struct {

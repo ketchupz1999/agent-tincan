@@ -299,8 +299,8 @@ func TestEventHubRetrySameEventIDAndGapRecovery(t *testing.T) {
 		t.Fatalf("gap webhook-id mismatch: header=%q payload=%v", evs[4].Headers.Get("webhook-id"), gapMsg["eventId"])
 	}
 	recMsg := evs[5].Payload
-	if recMsg["type"] != "event" || recMsg["data"].(map[string]any)["request_id"] != "req_3_recovered" {
-		t.Fatalf("expected recovered event 3, got %+v", recMsg)
+	if _, hasType := recMsg["type"]; hasType || recMsg["name"] != EventInboxRequest || recMsg["data"].(map[string]any)["request_id"] != "req_3_recovered" {
+		t.Fatalf("expected recovered event 3 without top-level type, got %+v", recMsg)
 	}
 }
 
@@ -314,7 +314,7 @@ func TestEventHub410GoneAndAgentRemovalTerminate(t *testing.T) {
 	srv, got, mu := startWebhookRecorder(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
 		var m map[string]any
 		_ = json.Unmarshal(body, &m)
-		if m["type"] == "event" {
+		if _, hasType := m["type"]; !hasType && m["name"] != nil {
 			w.WriteHeader(http.StatusGone)
 			return
 		}

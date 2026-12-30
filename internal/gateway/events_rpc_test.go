@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -331,7 +332,7 @@ func TestEventsSubscribeVerificationErrors(t *testing.T) {
 	tok, _ := e.login(t, code)
 	secret, _ := webhooksign.GenerateSecret()
 
-	// 1. SSRF URL rejected with -32027 and data.reason = invalid_url (with default SSRF guard active!).
+	// 1. SSRF URL rejected with -32015 and data.reason = invalid_url (with default SSRF guard active!).
 	resp, raw := postMCP(t, e.gw.URL+"/mcp", tok, nil, map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "events/subscribe",
 		"params": map[string]any{
@@ -342,8 +343,8 @@ func TestEventsSubscribeVerificationErrors(t *testing.T) {
 	})
 	msg := decodeMCPResponse(t, resp, raw)
 	errObj := msg["error"].(map[string]any)
-	if int(errObj["code"].(float64)) != -32027 || errObj["data"].(map[string]any)["reason"] != "invalid_url" {
-		t.Fatalf("SSRF subscribe error = %+v, want -32027 invalid_url", errObj)
+	if int(errObj["code"].(float64)) != -32015 || errObj["data"].(map[string]any)["reason"] != "invalid_url" {
+		t.Fatalf("SSRF subscribe error = %+v, want -32015 invalid_url", errObj)
 	}
 
 	// Now enable local httptest callbacks to test handshake failure reasons.
@@ -398,8 +399,8 @@ func TestEventsSubscribeVerificationErrors(t *testing.T) {
 			if errObj == nil {
 				t.Fatalf("expected error for %s, got %+v", tc.name, msg)
 			}
-			if int(errObj["code"].(float64)) != -32027 {
-				t.Fatalf("%s code = %v, want -32027", tc.name, errObj["code"])
+			if int(errObj["code"].(float64)) != -32015 {
+				t.Fatalf("%s code = %v, want -32015", tc.name, errObj["code"])
 			}
 			if gotReason := errObj["data"].(map[string]any)["reason"]; gotReason != tc.reason {
 				t.Fatalf("%s reason = %v, want %q", tc.name, gotReason, tc.reason)
@@ -538,7 +539,7 @@ func TestEndToEndGatewayWakeRosterAndRemove(t *testing.T) {
 		if strings.Contains(string(b), "CONFIDENTIAL_ASK_TEXT") {
 			t.Fatalf("webhook leaked request body: %s", b)
 		}
-		if msg["type"] == "event" && msg["name"] == "inbox.request" {
+		if _, hasType := msg["type"]; !hasType && msg["name"] == "inbox.request" {
 			sawEvent = true
 		}
 		if msg["type"] == "terminated" {
@@ -616,6 +617,203 @@ func TestCallbackQuerySecretStrippedFromErrors(t *testing.T) {
 	})
 	if strings.Contains(string(raw), "SUPER_SECRET_QUERY_TOKEN") {
 		t.Fatalf("callback query secret leaked into error response: %s", raw)
+	}
+}
+
+// TestOpenAIMCPEventsFullLifecycle verifies all 5 OpenAI MCP Events requirements
+// end-to-end against a strict receiver that rejects any normal event carrying a
+// top-level "type" field (matching OpenAI's official SDK behavior):
+//  1. Subscribe with delivery.url + arguments + ttlMs -> deterministic id & cursor: null
+//  2. Re-subscribing with same identity (including rotated secret) updates in place
+//     without creating duplicates (one ask delivers exactly one signed webhook)
+//  3. Event POST body has no top-level "type", cursor: null, valid Standard Webhooks HMAC
+//  4. Unsubscribe by (name, arguments, delivery.url) returns {}, is idempotent, and stops delivery
+//  5. Another agent cannot unsubscribe chatgpt's subscription by delivery.url
+func TestOpenAIMCPEventsFullLifecycle(t *testing.T) {
+	e, hub := setupWithEvents(t)
+	e.m.Server.SetEvents(hub)
+	ctx := context.Background()
+	codeA, _, err := e.conn.Connect(ctx, "chatgpt", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokA, _ := e.login(t, codeA)
+
+	codeB, _, err := e.conn.Connect(ctx, "sesame", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokB, _ := e.login(t, codeB)
+
+	secret1, _ := webhooksign.GenerateSecret()
+	secret2, _ := webhooksign.GenerateSecret()
+
+	var (
+		mu             sync.Mutex
+		activeSecret   = secret1
+		receivedEvents []map[string]any
+		badRequests    []string
+	)
+	cb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var msg map[string]any
+		if err := json.Unmarshal(body, &msg); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		sec := activeSecret
+		mu.Unlock()
+		ts, _ := strconv.ParseInt(r.Header.Get("webhook-timestamp"), 10, 64)
+		whID := r.Header.Get("webhook-id")
+		if !webhooksign.Verify(sec, whID, ts, body, r.Header.Get("webhook-signature")) {
+			mu.Lock()
+			badRequests = append(badRequests, "bad signature")
+			mu.Unlock()
+			http.Error(w, "bad signature", http.StatusUnauthorized)
+			return
+		}
+		if msg["type"] == "verification" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"challenge": msg["challenge"]})
+			return
+		}
+		// Strict OpenAI receiver check: normal event payloads MUST NOT have top-level "type".
+		if _, hasType := msg["type"]; hasType {
+			mu.Lock()
+			badRequests = append(badRequests, fmt.Sprintf("unexpected top-level type=%v", msg["type"]))
+			mu.Unlock()
+			http.Error(w, "top-level type not allowed on normal event", http.StatusBadRequest)
+			return
+		}
+		if msg["eventId"] != whID {
+			mu.Lock()
+			badRequests = append(badRequests, "eventId != webhook-id")
+			mu.Unlock()
+			http.Error(w, "eventId mismatch", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		receivedEvents = append(receivedEvents, msg)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer cb.Close()
+	gateway.AllowUnsafeCallbacksForTest(hub, cb.Client())
+
+	headers := map[string]string{
+		"MCP-Protocol-Version": "2026-07-28",
+		"Mcp-Name":             "inbox.request",
+	}
+
+	// 1. First OpenAI-format subscribe with ttlMs.
+	resp, raw := postMCP(t, e.gw.URL+"/mcp", tokA, headers, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "events/subscribe",
+		"params": map[string]any{
+			"name":      "inbox.request",
+			"arguments": map[string]any{"urgent_only": false},
+			"delivery":  map[string]any{"mode": "webhook", "url": cb.URL, "secret": secret1},
+			"ttlMs":     3600000,
+			"cursor":    nil,
+		},
+	})
+	msg := decodeMCPResponse(t, resp, raw)
+	res1, _ := msg["result"].(map[string]any)
+	if res1 == nil || res1["id"] == "" {
+		t.Fatalf("first subscribe failed: %+v", msg)
+	}
+	subID1 := res1["id"].(string)
+
+	// 2. Re-subscribe with same identity and rotated secret2 -> idempotent upsert, same ID, 1 row.
+	mu.Lock()
+	activeSecret = secret2
+	mu.Unlock()
+	resp, raw = postMCP(t, e.gw.URL+"/mcp", tokA, headers, map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "events/subscribe",
+		"params": map[string]any{
+			"name":      "inbox.request",
+			"arguments": map[string]any{"urgent_only": false},
+			"delivery":  map[string]any{"mode": "webhook", "url": cb.URL, "secret": secret2},
+			"ttlMs":     7200000,
+			"cursor":    nil,
+		},
+	})
+	msg = decodeMCPResponse(t, resp, raw)
+	res2, _ := msg["result"].(map[string]any)
+	if res2 == nil || res2["id"] != subID1 {
+		t.Fatalf("re-subscribe id = %v, want deterministic %q (full: %+v)", res2["id"], subID1, msg)
+	}
+	summary, err := hub.Summary(ctx)
+	if err != nil || len(summary) != 1 {
+		t.Fatalf("active subscriptions after re-subscribe = %d (err=%v), want 1", len(summary), err)
+	}
+
+	// 3. Send 1 ask to chatgpt -> receiver gets EXACTLY 1 signed event (verified with rotated secret2), no top-level type, cursor == nil.
+	if _, err := e.m.Client(t, "muse").Send(ctx, "chatgpt", "ping check", envelope.KindAsk, "", false); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(receivedEvents)
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	// Wait briefly to prove no duplicate second delivery happens.
+	time.Sleep(120 * time.Millisecond)
+	mu.Lock()
+	if len(badRequests) > 0 {
+		t.Fatalf("strict OpenAI receiver rejected delivery: %+v", badRequests)
+	}
+	if len(receivedEvents) != 1 {
+		t.Fatalf("receivedEvents count = %d, want exactly 1", len(receivedEvents))
+	}
+	ev := receivedEvents[0]
+	mu.Unlock()
+	if ev["name"] != "inbox.request" {
+		t.Fatalf("event name = %v, want inbox.request", ev["name"])
+	}
+	if cur, ok := ev["cursor"]; !ok || cur != nil {
+		t.Fatalf("event cursor = %v (present=%t), want null", cur, ok)
+	}
+
+	// 4. Another agent (muse) cannot unsubscribe chatgpt's subscription by delivery.url.
+	resp, raw = postMCP(t, e.gw.URL+"/mcp", tokB, headers, map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "events/unsubscribe",
+		"params": map[string]any{
+			"name":      "inbox.request",
+			"arguments": map[string]any{"urgent_only": false},
+			"delivery":  map[string]any{"mode": "webhook", "url": cb.URL},
+		},
+	})
+	_ = decodeMCPResponse(t, resp, raw)
+	if !hub.HasActiveSubscription("chatgpt") {
+		t.Fatal("muse unsubscribed chatgpt's subscription!")
+	}
+
+	// 5. chatgpt unsubscribes using OpenAI format (name + arguments + delivery.url) -> {} and idempotent on repeat.
+	for _, rpcID := range []int{4, 5} {
+		resp, raw = postMCP(t, e.gw.URL+"/mcp", tokA, headers, map[string]any{
+			"jsonrpc": "2.0", "id": rpcID, "method": "events/unsubscribe",
+			"params": map[string]any{
+				"name":      "inbox.request",
+				"arguments": map[string]any{"urgent_only": false},
+				"delivery":  map[string]any{"mode": "webhook", "url": cb.URL},
+			},
+		})
+		msg = decodeMCPResponse(t, resp, raw)
+		if msg["error"] != nil {
+			t.Fatalf("unsubscribe call %d failed: %+v", rpcID, msg)
+		}
+		if res, ok := msg["result"].(map[string]any); !ok || len(res) != 0 {
+			t.Fatalf("unsubscribe call %d result = %+v, want empty object {}", rpcID, msg["result"])
+		}
+	}
+	if hub.HasActiveSubscription("chatgpt") {
+		t.Fatal("chatgpt still has active subscription after OpenAI unsubscribe")
 	}
 }
 

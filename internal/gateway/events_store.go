@@ -200,7 +200,7 @@ var ErrTokenRevoked = errors.New("access token revoked or expired")
 // CreateSubscription sweeps expired subscriptions for the agent, enforces the
 // per-agent cap, and persists sub.
 func (s *EventStore) CreateSubscription(ctx context.Context, sub EventSubscription, ttl time.Duration) (EventSubscription, error) {
-	return s.createSubscription(ctx, "", sub, ttl)
+	return s.createSubscription(ctx, "", sub, ttl, false)
 }
 
 // CreateSubscriptionIfTokenActive atomically verifies that tokenHash is still a
@@ -211,10 +211,33 @@ func (s *EventStore) CreateSubscriptionIfTokenActive(ctx context.Context, tokenH
 	if tokenHash == "" {
 		return EventSubscription{}, ErrTokenRevoked
 	}
-	return s.createSubscription(ctx, tokenHash, sub, ttl)
+	return s.createSubscription(ctx, tokenHash, sub, ttl, false)
 }
 
-func (s *EventStore) createSubscription(ctx context.Context, tokenHash string, sub EventSubscription, ttl time.Duration) (EventSubscription, error) {
+// UpsertSubscriptionIfTokenActive creates or refreshes a subscription with the
+// same deterministic identity (id, agent, client_id) inside a single write
+// transaction after verifying tokenHash is still active. Refreshing an existing
+// subscription updates signing_secret, expires_at, updated_at, and clears error
+// counters without counting as a second subscription against maxSubsPerAgent.
+func (s *EventStore) UpsertSubscriptionIfTokenActive(ctx context.Context, tokenHash string, sub EventSubscription, ttl time.Duration) (EventSubscription, error) {
+	if tokenHash == "" {
+		return EventSubscription{}, ErrTokenRevoked
+	}
+	return s.createSubscription(ctx, tokenHash, sub, ttl, true)
+}
+
+// HasOwnedSubscription reports whether (agent, clientID) already has an active
+// subscription with the given ID.
+func (s *EventStore) HasOwnedSubscription(ctx context.Context, id, agent, clientID string) (bool, error) {
+	var has bool
+	err := s.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM gw_event_subscriptions WHERE id = ? AND agent = ? AND client_id = ? AND expires_at > ?)`,
+		id, agent, clientID, s.now().UnixMilli(),
+	).Scan(&has)
+	return has, err
+}
+
+func (s *EventStore) createSubscription(ctx context.Context, tokenHash string, sub EventSubscription, ttl time.Duration, upsert bool) (EventSubscription, error) {
 	filtersJSON, err := marshalFilters(sub.Filters)
 	if err != nil {
 		return EventSubscription{}, err
@@ -249,6 +272,37 @@ func (s *EventStore) createSubscription(ctx context.Context, tokenHash string, s
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM gw_event_subscriptions WHERE expires_at <= ?`, nowMs); err != nil {
 		return EventSubscription{}, err
+	}
+
+	if upsert {
+		var existingCreatedMs int64
+		err := tx.QueryRowContext(ctx,
+			`SELECT created_at FROM gw_event_subscriptions WHERE id = ? AND agent = ? AND client_id = ?`,
+			sub.ID, sub.Agent, sub.ClientID,
+		).Scan(&existingCreatedMs)
+		if err == nil {
+			if _, uerr := tx.ExecContext(ctx,
+				`UPDATE gw_event_subscriptions
+				 SET signing_secret = ?, expires_at = ?, consecutive_failures = 0, last_error = '', updated_at = ?
+				 WHERE id = ? AND agent = ? AND client_id = ?`,
+				sub.SigningSecret, expMs, nowMs, sub.ID, sub.Agent, sub.ClientID,
+			); uerr != nil {
+				return EventSubscription{}, uerr
+			}
+			if cerr := tx.Commit(); cerr != nil {
+				return EventSubscription{}, cerr
+			}
+			sub.ExpiresAt = exp
+			sub.CreatedAt = time.UnixMilli(existingCreatedMs).UTC()
+			sub.UpdatedAt = now
+			if sub.Filters == nil {
+				sub.Filters = map[string]any{}
+			}
+			return sub, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return EventSubscription{}, err
+		}
 	}
 
 	var count int
@@ -364,6 +418,56 @@ func (s *EventStore) DeleteSubscription(ctx context.Context, id, agent, clientID
 		return false, err
 	}
 	return true, tx.Commit()
+}
+
+// DeleteSubscriptionsByIdentity removes any subscriptions owned by
+// (agent, clientID) matching (eventName, canonical filters, callbackURL) and
+// their pending deliveries, returning the deleted subscription IDs.
+func (s *EventStore) DeleteSubscriptionsByIdentity(ctx context.Context, agent, clientID, eventName string, filters map[string]any, callbackURL string) ([]string, error) {
+	filtersJSON, err := marshalFilters(filters)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id FROM gw_event_subscriptions
+		 WHERE agent = ? AND client_id = ? AND event_name = ? AND filters_json = ? AND callback_url = ?`,
+		agent, clientID, eventName, filtersJSON, callbackURL,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if len(ids) == 0 {
+		return nil, tx.Commit()
+	}
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM gw_event_deliveries WHERE subscription_id = ?`, id); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM gw_event_subscriptions WHERE id = ? AND agent = ? AND client_id = ?`, id, agent, clientID); err != nil {
+			return nil, err
+		}
+	}
+	return ids, tx.Commit()
 }
 
 // ForceDeleteSubscription deletes a subscription by ID (e.g. on 410 Gone or failure cap)

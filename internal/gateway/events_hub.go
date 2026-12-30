@@ -575,12 +575,15 @@ func matchesRequestIDFilter(filters map[string]any, reqID string) bool {
 }
 
 func buildEventEnvelope(eventID, name string, ts time.Time, data map[string]any) (string, error) {
+	// OpenAI MCP Events / SEP-3415: normal event payloads must NOT carry a
+	// top-level "type" field (which is reserved for protocol control notices
+	// such as verification, gap, and terminated), and cursor is null when
+	// webhook replay is not supported.
 	b, err := json.Marshal(map[string]any{
-		"type":      "event",
 		"eventId":   eventID,
 		"name":      name,
 		"timestamp": ts.UTC().Format(time.RFC3339),
-		"cursor":    eventID,
+		"cursor":    nil,
 		"data":      data,
 	})
 	if err != nil {
